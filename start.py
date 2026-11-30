@@ -11,7 +11,8 @@ from urllib.request import build_opener, ProxyHandler
 import webbrowser
 
 ROOT = Path(__file__).resolve().parent
-URL = 'http://127.0.0.1:8771'
+PORT = 8461
+URL = f'http://127.0.0.1:{PORT}'
 EXPECTED_VERSION = '0.2.0'
 
 
@@ -30,12 +31,12 @@ def compatible(data):
 def port_in_use():
     with socket.socket() as connection:
         connection.settimeout(.5)
-        return connection.connect_ex(('127.0.0.1', 8771)) == 0
+        return connection.connect_ex(('127.0.0.1', PORT)) == 0
 
 
 def spawn_server(executable, out, err):
     args = [str(executable), '-m', 'uvicorn', 'app:app', '--host',
-            '127.0.0.1', '--port', '8771', '--workers', '1', '--no-access-log']
+            '127.0.0.1', '--port', str(PORT), '--workers', '1', '--no-access-log']
     options = dict(cwd=ROOT/'backend', stdin=subprocess.DEVNULL, stdout=out, stderr=err)
     if os.name != 'nt':
         return subprocess.Popen(args, start_new_session=True, **options)
@@ -56,10 +57,10 @@ def spawn_server(executable, out, err):
 def main(open_browser=True):
     data=health()
     if data and not compatible(data):
-        raise RuntimeError('Port 8771 runs a different/older service. Stop that service before starting Xiyan 0.2.0.')
+        raise RuntimeError('Port 8461 runs a different/older service. Stop that service before starting Xiyan 0.2.0.')
     if not data:
         if port_in_use():
-            raise RuntimeError('8771端口已被占用，但不是可用的析言服务。请检查占用进程，不要重复启动。')
+            raise RuntimeError('8461端口已被占用，但不是可用的析言服务。请检查占用进程，不要重复启动。')
         executable=ROOT/'backend'/'.venv'/'Scripts'/'python.exe'
         if not executable.exists():
             raise RuntimeError('Backend .venv is missing. Follow backend/README.md to install dependencies.')
@@ -69,7 +70,7 @@ def main(open_browser=True):
             data=health()
             if compatible(data): break
             if data:
-                raise RuntimeError('8771端口出现其他服务，启动已停止。')
+                raise RuntimeError('8461端口出现其他服务，启动已停止。')
             if process.poll() is not None:
                 # Another simultaneous launcher may have won the port.
                 if compatible(health()):

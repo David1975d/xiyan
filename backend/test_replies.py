@@ -64,13 +64,17 @@ class ReplyTests(unittest.TestCase):
                 chosen=['P','E','WAIT','REVIEWED','SAVED']
                 result=client.post(route,json={'version':1,'review_ids':chosen})
                 self.assertEqual(result.status_code,200,result.text)
-                self.assertEqual(result.json()['adoption'],{'saved':2,'existing':1,'pending':2})
+                # Current one-click operation saves AND confirms. Existing text with
+                # no matching basis is preserved but cannot silently be confirmed.
+                self.assertEqual(result.json()['adoption'],{'saved':2,'existing':1,'pending':3,'confirmed':2})
                 exported=client.get('/api/tasks/organized-test/export?format=json').json()
                 by_id={r['review_id']:r for r in exported['records']}
                 self.assertTrue(by_id['E']['reply_text']);self.assertTrue(by_id['P']['reply_text'])
                 for identifier in ['O','WAIT','REVIEWED']:self.assertFalse(by_id[identifier].get('reply_text'))
                 self.assertTrue(by_id['REVIEWED']['reviewed']);self.assertFalse(by_id['E']['reviewed'])
                 self.assertEqual(by_id['SAVED']['reply_text'],'已有回复')
+                self.assertFalse(by_id['SAVED']['reply']['confirmed'])
+                self.assertTrue(by_id['E']['reply']['confirmed'])
                 self.assertEqual(client.post(route,json={'version':1,'review_ids':chosen}).status_code,409)
 
     def test_bulk_praise_includes_notes_preserves_existing_and_is_atomic(self):
@@ -97,12 +101,14 @@ class ReplyTests(unittest.TestCase):
                 self.assertEqual(client.post(route,json={'version':999}).status_code,409)
                 response=client.post(route,json={'version':1})
                 self.assertEqual(response.status_code,200,response.text)
-                self.assertEqual(response.json()['adoption'],{'saved':11,'existing':1,'pending':1})
+                self.assertEqual(response.json()['adoption'],{'saved':11,'existing':1,'pending':2,'confirmed':11})
                 exported=client.get('/api/tasks/bulk-test/export?format=json').json()
                 for r in exported['records'][:12]:
                     self.assertTrue(r['reply_text']);self.assertFalse(r['reviewed'])
                 self.assertEqual(exported['records'][1]['reply_text'],exported['records'][1]['reply']['recommendation'])
                 self.assertEqual(exported['records'][2]['reply_text'],'原有人工最终回复')
+                self.assertFalse(exported['records'][2]['reply']['confirmed'])
+                self.assertTrue(exported['records'][0]['reply']['confirmed'])
                 self.assertFalse(exported['records'][12].get('reply_text'))
                 self.assertFalse(exported['records'][13].get('reply_text'))
                 events=len(exported['audit'])

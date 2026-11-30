@@ -1,25 +1,26 @@
-# 析言
+# 析言｜蛋白粉差评解读与回复工作台
 
-评论理解与反馈处理助手。将一批商品评价整理为可查看原文、核对依据、人工修正和准备回复的清单。
+帮助客服理解整条差评、保留原文依据、完成必要的人工复核、准备最终回复，并汇总同批评论中的问题。
 
-当前为 **v0.2.0 本机测试版**。产品需求见 [PRD](PRD-析言.md)。需求中的规划能力不等于已经实现。
+当前源码快照：2026-11-30；最新产品需求为 [PRD v0.8](PRD-析言.md)。接口兼容标识仍为 v0.2.0。当前为本机测试版，工程测试不代表语义准确率或业务提效已经验收。
 
-## 功能
+## 当前能力
 
-- CSV 导入与预览，保留初评、追评和来源。
-- 模型提取反馈，区分一般好评、具体体验和其他评价；体验细分为口味、冲调、包装、规格。
-- 查看原文与分析依据，记录人工修正、核查说明及复核状态。
-- 基于规则准备回复，人工编辑后保存；不自动发送到电商平台。
-- 保存和切换批次，恢复误删批次，导出 CSV／JSON。
+- CSV预览与显式开始分析，批次持久化、失败恢复和导出。
+- negative-v1整条理解：问题概述、多问题标签、连续原文依据与对象。
+- complaint-triage-v4分流：可直接处理、事实存疑、影响回复的语义或信息缺口；保留实际人工复核记录。
+- 人工确认、修改或保留未知，回复编辑及确认；分析依据变化后校验回复有效性。
+- 可直接处理评论的一键回复，按规则复用明确模板或调用配置的模型；费用随实际请求产生。
+- 最多五类的证据聚合复盘、关联评论及行动留存；复盘数量可以重叠，不代表全店发生率。
 
-视频专用语境分析、商家资料检索、模型个性化回复和公网服务尚未完成。降低人工处理时间是待验证目标。
+旧版四维工作台仍在根路径，新版差评工作台为 `/negative`，两者保留各自数据协议。回复仅保存在工作台，不自动发送电商平台。
 
-## 安装与启动
+## 安装与启动（Windows PowerShell）
 
-以下命令用于 Windows PowerShell。需要安装带有 Tkinter 的 Python 3.10 或更新版本。
+需要带Tkinter的Python 3.10或更新版本。
 
 ```powershell
-git clone https://github.com/David1975d/git.git xiyan
+git clone https://github.com/David1975d/xiyan.git
 cd xiyan
 python -m venv backend/.venv
 & ./backend/.venv/Scripts/python.exe -m pip install -r backend/requirements-lock.txt
@@ -27,39 +28,28 @@ python -m venv backend/.venv
 & ./backend/.venv/Scripts/python.exe start.py
 ```
 
-在配置窗口填写兼容接口的服务地址、模型、密钥和接口类型。配置保存在 `model-pilot/config.local.json`，不应提交到仓库。配置窗口本身不调用模型；实际分析会向配置的服务发送评论并可能产生费用。
+配置兼容接口的服务地址、模型、密钥及接口类型，保存到本机 `model-pilot/config.local.json`。启动后访问 <http://127.0.0.1:8461/negative>；旧版入口为 <http://127.0.0.1:8461/>。后续可双击 `启动析言.cmd`，只运行单进程。
 
-浏览器访问 <http://127.0.0.1:8771>。以后可双击 `启动析言.cmd`。仅运行单个服务进程。
+开始分析或生成回复会向所配置的服务发送评论，并可能计费。配置窗口自身不调用模型。
 
-## 输入与使用
+## 输入与保存
 
-1. 使用 [CSV 模板](review-import-template.csv)准备数据，或导入 [虚构示例](review-import-example.csv)。
-2. 预览字段并填写商品范围，确认后开始分析。
-3. 查看分类和复核状态，对需要判断的记录补充事实或修正结果。
-4. 准备并保存回复，导出整批结果。
+CSV的 `main_text` 必填，其他可选字段为 `review_id`、`followup_text`、`source_ref`、`flavor`、`specification`、`platform_rating`。初评和追评放同一行。可参考 [空模板](review-import-template.csv)和 [虚构示例](review-import-example.csv)。
 
-CSV 中 `main_text` 必填，其余字段可选：`review_id`、`followup_text`、`source_ref`、`flavor`、`specification`、`platform_rating`。初评和追评放在同一行。无效输入应先修正再分析。
-
-结果保存在本机 `backend/data/`。清除浏览器会话后，不能保证从原入口找到历史批次。本项目未提供账号系统或公网部署方案。
-
-## 结构
-
-```text
-backend/          FastAPI 接口、任务执行、SQLite 存储、规则及测试
-frontend/         同源工作台 HTML、CSS、JavaScript
-model-pilot/      模型适配、提示词、配置模板及测试
-PRD-析言.md       产品需求定稿
-start.py          本机启动器
-```
+SQLite结果位于 `backend/data/`，浏览器会话关联批次；当前没有账号和跨设备同步系统。仓库不包含真实评论、人工标注表、密钥、数据库、日志、截图、研究底稿和内部迭代记录。
 
 ## 测试
 
-测试使用虚构输入及模拟模型，不产生模型费用。
+公开包中的测试使用模拟模型及虚构输入，不产生模型费用。依赖未公开历史评论样本的一项测试在缺少样本时明确跳过。
 
 ```powershell
-& ./backend/.venv/Scripts/python.exe -m unittest discover -s backend -p 'test_*.py'
-& ./backend/.venv/Scripts/python.exe -m unittest discover -s model-pilot -p 'test_*.py'
+& ./backend/.venv/Scripts/python.exe -m unittest discover -s backend -p "test_*.py"
+& ./backend/.venv/Scripts/python.exe -m unittest discover -s model-pilot -p "test_*.py"
 & ./backend/.venv/Scripts/python.exe -m unittest test_start
 ```
 
-仓库不包含真实评论、私人截图、密钥、数据库、运行日志或内部研究记录。问题与建议可通过 [Issues](https://github.com/David1975d/git/issues)反馈。
+## 版本与反馈
+
+- [2026-10-31蛋白粉评论基线](https://github.com/David1975d/xiyan/tree/f39f50db569e32a2559c001c101a47d8123f73aa)
+- 后续开发更新 main；日期基线用于定位当时源码，兼容版本号与PRD版本分别维护。
+- [问题与建议](https://github.com/David1975d/xiyan/issues)

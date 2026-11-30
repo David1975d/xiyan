@@ -15,6 +15,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from domain import MAX_BODY, MAX_REVIEWS, VERSION, Problem, export_csv, parse_csv, statistics, public_review
 from service import PilotRunner, Service
 from store import Store
+from negative import MAX_REVIEW_CHECKS
 
 COOKIE = 'review_session'
 
@@ -36,6 +37,8 @@ class TaskInput(StrictModel):
     dataset_kind: Literal['user_supplied', 'synthetic_development']
     platform: str = Field(default='', max_length=20)
     product_name: str = Field(default='', max_length=60)
+    analysis_schema: Literal['negative-v1', 'legacy-v1'] | None = None
+    start_analysis: StrictBool = True
 
 
 class Feedback(StrictModel):
@@ -66,6 +69,31 @@ class ResumeInput(StrictModel):
 
 class AdoptRepliesInput(ResumeInput):
     review_ids: list[str] = Field(min_length=1, max_length=MAX_REVIEWS)
+
+
+class CheckUpdate(StrictModel):
+    check_id: str = Field(min_length=1, max_length=80)
+    result: Literal['open', 'confirmed', 'contradicted', 'unresolved']
+    conclusion: str = Field(max_length=1500)
+    evidence: str | None = Field(default=None, max_length=1500)
+    review_scope: Literal['model_interpretation'] | None = None
+    boundary_accepted: StrictBool = False
+    handling_boundary: str = Field(default='', max_length=1000)
+
+
+class NegativeEditInput(ResumeInput):
+    change_reason: str = Field(min_length=1, max_length=500)
+    analysis: dict | None = None
+    check_updates: list[CheckUpdate] | None = Field(default=None, max_length=MAX_REVIEW_CHECKS)
+    reply_text: str | None = Field(default=None, max_length=2000)
+    reply_confirmed: StrictBool | None = None
+
+
+class RetrospectiveActionInput(ResumeInput):
+    owner_name: str = Field(min_length=1, max_length=100)
+    action: str = Field(min_length=1, max_length=1000)
+    status: Literal['planned', 'in_progress', 'done', 'blocked']
+    note: str = Field(default='', max_length=1500)
 
 
 class BodyLimit:
@@ -174,10 +202,14 @@ def create_app(data_dir=None, runner=None, start_worker=True):
     def index():
         return FileResponse(Path(__file__).resolve().parents[1] / 'frontend' / 'index.html')
 
+    @app.get('/negative', include_in_schema=False)
+    def negative_workspace():
+        return FileResponse(Path(__file__).resolve().parents[1] / 'frontend' / 'negative.html')
+
     @app.get('/{asset}', include_in_schema=False)
     def frontend_asset(asset: str):
         # Exact allowlist: never expose config, SQLite, logs or research materials.
-        if asset not in {'index.html','styles.css','app.js','live.js'}:
+        if asset not in {'index.html','styles.css','app.js','live.js','negative.js','negative.css'}:
             raise Problem(404, 'not_found', '文件不存在。')
         return FileResponse(Path(__file__).resolve().parents[1] / 'frontend' / asset)
 
@@ -185,7 +217,9 @@ def create_app(data_dir=None, runner=None, start_worker=True):
     def health():
         return {'status': 'ok', 'service_id': 'xiyan-review', 'version': VERSION,
                 'workspace_connected': True, 'max_reviews': MAX_REVIEWS, 'mode': 'local_single_worker',
-                'review_notes_and_history': True}
+                'review_notes_and_history': True,
+                'analysis_schemas': ['negative-v1', 'legacy-v1'],
+                'negative_review_processing': True, 'retrospective': 'evidence_aggregation'}
 
     @app.get('/api/session')
     def session(request: Request, response: Response):
@@ -204,23 +238,35 @@ def create_app(data_dir=None, runner=None, start_worker=True):
         return {'import_id': identifier, 'count': data['count'], 'headers': data['headers'],
                 'preview': [{k:v for k,v in r.items() if k in allowed} for r in data['records']], 'model_called': False}
 
+    @app.post('/api/negative/tasks', status_code=202)
     @app.post('/api/tasks', status_code=202)
     def create_task(body: TaskInput, request: Request):
         identity = owner(request, True)
-        settings = service.runner.prepare()
+        selected_schema = body.analysis_schema or ('negative-v1' if request.url.path == '/api/negative/tasks' else 'legacy-v1')
+        if request.url.path == '/api/negative/tasks' and selected_schema != 'negative-v1':
+            raise Problem(422, 'negative_schema_required', '差评入口仅接受negative-v1版本。')
+        settings = (service.runner.prepare_for(selected_schema) if hasattr(service.runner, 'prepare_for')
+                    else service.runner.prepare())
+        if (body.analysis_schema is not None or request.url.path == '/api/negative/tasks') and settings.get('analysis_schema', 'legacy-v1') != selected_schema:
+            raise Problem(503, 'schema_not_supported', '当前模型适配器不支持所选分析版本。')
+        if not body.start_analysis and settings.get('analysis_schema') != 'negative-v1':
+            raise Problem(422, 'negative_schema_required', '待分析导入仅适用于新版工作台。')
         task, created = store.create_task(identity, body.import_id, body.request_id, body.name,
                                           body.product_scope, body.dataset_kind, settings,
-                                          platform=body.platform, product_name=body.product_name)
-        service.wake.set()
+                                          platform=body.platform, product_name=body.product_name,
+                                          start_analysis=body.start_analysis)
+        if body.start_analysis:
+            service.wake.set()
         return {**public_task(task), 'created': created}
 
     @app.get('/api/tasks/current')
-    def current_task(request: Request):
-        return {'task': public_task(store.current_task(owner(request)))}
+    def current_task(request: Request, analysis_schema: Literal['legacy-v1','negative-v1']='legacy-v1'):
+        return {'task': public_task(store.current_task(owner(request), analysis_schema))}
 
     @app.get('/api/tasks')
-    def task_history(request: Request, deleted: bool=False):
-        return {'tasks': [public_task(task) for task in store.list_tasks(owner(request), deleted)]}
+    def task_history(request: Request, deleted: bool=False, analysis_schema: Literal['legacy-v1','negative-v1'] | None=None):
+        return {'tasks': [public_task(task) for task in store.list_tasks(owner(request), deleted)
+                          if analysis_schema is None or task.get('analysis_schema','legacy-v1')==analysis_schema]}
 
     @app.delete('/api/tasks/{task_id}')
     def delete_task(task_id: str, body: ResumeInput, request: Request):
@@ -244,17 +290,95 @@ def create_app(data_dir=None, runner=None, start_worker=True):
         return public_task(store.get_task(owner(request), task_id))
 
     @app.get('/api/tasks/{task_id}/reviews')
-    def get_reviews(task_id: str, request: Request, offset: int=0, limit: int=20):
+    def get_reviews(task_id: str, request: Request, offset: int=0, limit: int=20,
+                    q: str='', processing_state: Literal['ready','pending_check','checked','incomplete'] | None=None,
+                    topic: str | None=None, view: Literal['full','summary']='full',
+                    check_kind: Literal['expression','information','fact'] | None=None):
         task = store.get_task(owner(request), task_id)
         if offset<0 or limit<1 or limit>20:
             raise Problem(422, 'invalid_pagination', 'offset须非负，limit须在1至20之间。')
-        return {'version': task['version'], 'total': len(task['records']), 'records': [public_review(r) for r in task['records'][offset:offset+limit]]}
+        from negative import select, statistics as negative_statistics
+        if len(q)>500 or (topic is not None and len(topic)>60):
+            raise Problem(422, 'invalid_filter', '搜索最多500字，主题最多60字。')
+        base = select(task['records'], q, topic=topic)
+        records = select(base, processing_state=processing_state, check_kind=check_kind)
+        page = records[offset:offset+limit]
+        if view == 'summary':
+            if task.get('analysis_schema') != 'negative-v1':
+                raise Problem(409, 'negative_schema_required', '概括列表仅适用于新版差评分析。')
+            from negative import projection
+            page = [{'review_id': r['review_id'], 'execution': r['execution'],
+                     **{k:v for k,v in projection(r).items() if k != 'check_items'},
+                     'reply_confirmed': public_review(r)['reply'].get('confirmed', False)} for r in page]
+        else:
+            page = [public_review(r) for r in page]
+        return {'version': task['version'], 'total': len(records), 'batch_total': len(task['records']),
+                'state_counts': negative_statistics(base)['processing_states'],
+                'records': page}
+
+    @app.get('/api/tasks/{task_id}/reviews/{review_id}')
+    def get_review(task_id: str, review_id: str, request: Request):
+        task = store.get_task(owner(request), task_id)
+        record = next((r for r in task['records'] if r['review_id'] == review_id), None)
+        if record is None:
+            raise Problem(404, 'review_not_found', '该评价不存在。')
+        return {'version': task['version'], 'record': public_review(record)}
+
+    @app.patch('/api/tasks/{task_id}/reviews/{review_id}/processing')
+    def process_negative(task_id: str, review_id: str, body: NegativeEditInput, request: Request):
+        changes = body.model_dump(exclude={'version', 'change_reason'}, exclude_none=True)
+        task = service.process_negative(owner(request, True), task_id, review_id, body.version,
+                                        changes, body.change_reason)
+        return public_task(task)
+
+    @app.get('/api/tasks/{task_id}/retrospective')
+    def get_retrospective(task_id: str, request: Request, format: Literal['json','markdown']='json',
+                          version: int | None=None):
+        from negative import retrospective
+        task = store.get_task(owner(request), task_id)
+        if task.get('analysis_schema') != 'negative-v1':
+            raise Problem(409, 'negative_schema_required', '历史批次保留原规则，未自动重分析。')
+        if version is not None and version != task['version']:
+            raise Problem(409, 'version_conflict', '复盘版本已变化，请刷新。')
+        report = retrospective(task)
+        if format == 'json':
+            return report
+        from negative import report_markdown
+        return Response(report_markdown(task, report), media_type='text/markdown',
+                        headers={'Content-Disposition': f'attachment; filename="retrospective-{task_id}.md"'})
+
+    @app.patch('/api/tasks/{task_id}/retrospective/actions/{topic_id}')
+    def save_retrospective_action(task_id: str, topic_id: str, body: RetrospectiveActionInput, request: Request):
+        values = body.model_dump(exclude={'version'})
+        if not values['owner_name'].strip() or not values['action'].strip():
+            raise Problem(422, 'action_required', '请填写负责人和具体行动。')
+        task = service.record_retrospective_action(owner(request, True), task_id, body.version, topic_id, values)
+        return public_task(task)
+
+    @app.get('/api/tasks/{task_id}/review-feedback')
+    def get_review_feedback(task_id: str, request: Request):
+        task = store.get_task(owner(request), task_id)
+        if task.get('analysis_schema') != 'negative-v1':
+            raise Problem(409, 'negative_schema_required', '仅适用于新版评论复核。')
+        from negative import review_feedback
+        return {'task_id':task_id,'version':task['version'],**review_feedback(task['records'])}
+
+    @app.get('/api/tasks/{task_id}/usage')
+    def get_usage(task_id: str, request: Request):
+        task, events = store.export_snapshot(owner(request), task_id)
+        from negative import usage_report
+        return usage_report(task, events)
 
     @app.patch('/api/tasks/{task_id}/reviews/{review_id}')
     def edit(task_id: str, review_id: str, body: EditInput, request: Request):
         task = service.edit(owner(request, True), task_id, review_id, body.version,
                             [f.model_dump(exclude_none=True) for f in body.feedback], body.reviewed, body.change_reason, body.review_note, body.review_resolution, body.reply_text, body.reply_confirmed)
         return public_task(task)
+
+    @app.post('/api/tasks/{task_id}/replies/generate-ready')
+    def generate_ready_replies(task_id: str, body: ResumeInput, request: Request):
+        task, count = service.generate_ready_reply_group(owner(request, True), task_id, body.version)
+        return {**public_task(task), 'generated_count':count}
 
     @app.post('/api/tasks/{task_id}/replies/adopt-praise')
     def adopt_praise(task_id: str, body: ResumeInput, request: Request):
@@ -271,22 +395,55 @@ def create_app(data_dir=None, runner=None, start_worker=True):
     def resume(task_id: str, body: ResumeInput, request: Request):
         return public_task(service.resume(owner(request, True), task_id, body.version))
 
+    @app.post('/api/tasks/{task_id}/start', status_code=202)
+    def start_draft(task_id: str, body: ResumeInput, request: Request):
+        return public_task(service.start_draft(owner(request, True), task_id, body.version))
+
     @app.get('/api/tasks/{task_id}/audit')
     def audit(task_id: str, request: Request):
         return {'events': store.events(owner(request), task_id)}
 
     @app.get('/api/tasks/{task_id}/export')
-    def export(task_id: str, request: Request, format: Literal['csv','json']='csv', version: int | None=None):
+    def export(task_id: str, request: Request, format: Literal['csv','json']='csv', version: int | None=None,
+               scope: Literal['all','filtered']='all', q: str='',
+               processing_state: Literal['ready','pending_check','checked','incomplete'] | None=None,
+               topic: str | None=None):
         identity = owner(request)
         task, events = store.export_snapshot(identity, task_id)
         if version is not None and version != task['version']:
             raise Problem(409, 'version_conflict', '导出版本已变化，请重新读取。')
+        if len(q)>500 or (topic is not None and len(topic)>60):
+            raise Problem(422, 'invalid_filter', '搜索最多500字，主题最多60字。')
+        if scope == 'all' and (q or processing_state or topic):
+            raise Problem(422, 'explicit_export_scope_required', '筛选导出请明确选择scope=filtered。')
+        batch_total = len(task['records'])
+        report = None
+        if task.get('analysis_schema') == 'negative-v1':
+            from negative import retrospective, select
+            records = select(task['records'], q, processing_state, topic) if scope == 'filtered' else task['records']
+            report = retrospective(task, records)
+            task = {**task, 'records': records}
+            if scope == 'filtered':
+                ids = {r['review_id'] for r in records}
+                events = [e for e in events if e['payload'].get('review_id') in ids]
+                topic_ids = {t['topic_id'] for t in report['topics']}
+                task['retrospective_actions'] = {k:v for k,v in task.get('retrospective_actions', {}).items() if k in topic_ids}
+        elif scope == 'filtered':
+            raise Problem(422, 'negative_schema_required', '筛选导出当前仅支持新版差评。')
         if format=='csv':
             content, media = export_csv(task), 'text/csv'
         else:
-            content = json.dumps({**task, 'records':[public_review(r) for r in task['records']], 'statistics': statistics(task['records']), 'audit': events}, ensure_ascii=False)
+            extra = {}
+            if report is not None:
+                extra['retrospective'] = report
+                extra['export_scope'] = {'scope': scope, 'batch_total': batch_total,
+                    'exported_reviews': len(task['records']), 'query': q, 'processing_state': processing_state,
+                    'topic': topic, 'audit_scope': 'full_batch' if scope == 'all' else 'selected_reviews_only'}
+            content = json.dumps({**task, **extra, 'records':[public_review(r) for r in task['records']], 'statistics': statistics(task['records']), 'audit': events}, ensure_ascii=False)
             media = 'application/json'
-        return Response(content, media_type=media, headers={'Content-Disposition': f'attachment; filename="reviews-{task_id}.{format}"'})
+        return Response(content, media_type=media, headers={
+            'Content-Disposition': f'attachment; filename="reviews-{task_id}.{format}"',
+            'X-Export-Scope': scope, 'X-Batch-Total': str(batch_total), 'X-Exported-Reviews': str(len(task['records']))})
 
     return app
 

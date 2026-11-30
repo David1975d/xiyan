@@ -50,7 +50,10 @@ def simple_praise(record):
 
 def public_review(record):
     from replies import reply_plan
-    return {**record, 'reply':reply_plan(record), 'comment_type':comment_type(record), 'service_notes':record.get('service_notes',[])}
+    from negative import is_negative, projection, effective_analysis
+    extra = projection(record) if is_negative(record) else {}
+    if is_negative(record): extra['display_analysis'] = effective_analysis(record)
+    return {**record, **extra, 'reply':reply_plan(record), 'comment_type':comment_type(record), 'service_notes':record.get('service_notes',[])}
 
 
 class Problem(Exception):
@@ -135,6 +138,9 @@ def check_feedback(items, review):
 
 
 def needs_review(record):
+    from negative import is_negative, state
+    if is_negative(record):
+        return state(record) == 'pending_check'
     if record['execution'] != 'completed':
         return False
     if simple_praise(record):
@@ -147,6 +153,10 @@ def needs_review(record):
 
 
 def review_state(record):
+    from negative import is_negative, state
+    if is_negative(record):
+        # Compatibility labels for the existing UI, not the new processing API.
+        return {'ready':'已整理', 'checked':'已人工复核', 'pending_check':'待复核'}.get(state(record), '未完成分析')
     if record['execution'] != 'completed':
         return '未完成分析'
     if record['reviewed']:
@@ -172,10 +182,16 @@ def statistics(records):
             'mentioned':sum(any(f['dimension']==dim for f in r['feedback']) for r in completed),
             'negative':sum(any(f['dimension']==dim and f['attitude']=='负向' for f in r['feedback']) for r in completed),
             'needs_review':sum(any(f['dimension']==dim and (f['needs_review'] or f['attitude']=='不明确') for f in r['feedback']) for r in completed)}
+    if any(r.get('analysis_schema') == 'negative-v1' for r in records):
+        from negative import statistics as negative_statistics
+        result['negative_analysis'] = negative_statistics(records)
     return result
 
 
 def export_csv(task):
+    if task.get('analysis_schema') == 'negative-v1':
+        from negative import export_csv as negative_csv
+        return negative_csv(task)
     output=io.StringIO(newline='')
     writer=csv.writer(output)
     writer.writerow(['评价编号','初评原文','追评','来源','维度','态度','摘要','依据','发表阶段','待确认','复核状态','执行状态','数据类型','复核说明','原始分析备注','图片表情','评论类型','补充说明','补充说明依据','分类来源','核查答复','回复草稿','回复准备状态','回复来源','处理建议','回复推荐'])

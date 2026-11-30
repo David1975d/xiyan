@@ -94,11 +94,15 @@ class Store:
     def put_task(db, task):
         db.execute('UPDATE tasks SET payload=? WHERE id=?',(stable_json(task),task['task_id']))
 
-    def create_task(self, owner, import_id, request_id, name, product_scope, dataset_kind, settings, platform='', product_name=''):
+    def create_task(self, owner, import_id, request_id, name, product_scope, dataset_kind, settings, platform='', product_name='', start_analysis=True):
         from batches import business_name
         identity=[import_id,name,product_scope,dataset_kind]
         if platform or product_name:
             identity += [platform,product_name]
+        if settings.get('analysis_schema'):
+            identity += [settings['analysis_schema']]
+        if not start_analysis:
+            identity += ['draft']
         fingerprint=hashlib.sha256(stable_json(identity).encode()).hexdigest()
         with self.transaction() as db:
             old=db.execute('SELECT * FROM tasks WHERE owner=? AND request_id=?',(owner,request_id)).fetchone()
@@ -120,8 +124,12 @@ class Store:
             identifier=uuid.uuid4().hex
             task={'task_id':identifier,'name':name,'product_scope':product_scope,'dataset_kind':dataset_kind,
                   'platform':platform,'product_name':product_name,
-                  'status':'queued','version':1,'records':data['records'],'settings':settings,
+                  'status':'queued' if start_analysis else 'draft','version':1,'records':data['records'],'settings':settings,
                   'created_at':time.time(),'billing_uncertain':False}
+            if settings.get('analysis_schema'):
+                task['analysis_schema'] = settings['analysis_schema']
+                for record in task['records']:
+                    record['analysis_schema'] = settings['analysis_schema']
             db.execute('INSERT INTO tasks VALUES(?,?,?,?,?,?)',(identifier,owner,request_id,fingerprint,stable_json(task),time.time()))
             self.event(db,identifier,'task_created',{'count':len(task['records']),'settings':settings})
             return task,True
@@ -133,11 +141,11 @@ class Store:
                 raise Problem(410,'task_deleted','批次已移入回收站，可在管理批次中恢复。')
             return task
 
-    def current_task(self, owner):
+    def current_task(self, owner, analysis_schema=None):
         with self.transaction() as db:
             for row in db.execute('SELECT payload FROM tasks WHERE owner=? ORDER BY created DESC',(owner,)):
                 task=json.loads(row['payload'])
-                if not task.get('deleted_at'):return task
+                if not task.get('deleted_at') and (analysis_schema is None or task.get('analysis_schema','legacy-v1')==analysis_schema):return task
             return None
 
     def list_tasks(self, owner, deleted=False):

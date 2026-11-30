@@ -230,7 +230,7 @@ async function showReviewHistory(record) {
 }
 
 async function refreshHistory() {
-  const data=await jsonApi('/api/tasks');
+  const data=await jsonApi('/api/tasks?analysis_schema=legacy-v1');
   $('#task-history').innerHTML='<option value="">选择已保存批次</option>'+data.tasks.map(t=>`<option value="${esc(t.task_id)}" ${t.task_id===liveTask?.task_id?'selected':''}>${esc(t.name)}</option>`).join('');
 }
 $('#task-history').onchange=async event=>{

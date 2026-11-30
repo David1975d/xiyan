@@ -11,6 +11,9 @@ def praise_reply_allowed(record):
 
 def handling_guidance(record):
     """Suggest checks and next steps, without asserting disputed business facts."""
+    if record.get('analysis_schema') == 'negative-v1':
+        analysis = record.get('analysis') or {}
+        return analysis.get('actions', []), analysis.get('reply_recommendation', '')
     if praise_reply_allowed(record):
         return ([{'title':'直接致谢', 'detail':'保留整体认可，使用简短回复即可，无需额外核查。'}],
                 '感谢您的认可与支持！很高兴这次购物让您满意，期待再次为您服务。')
@@ -62,6 +65,9 @@ def handling_guidance(record):
 
 
 def reply_basis(record):
+    if record.get('analysis_schema') == 'negative-v1':
+        fields = {key: record.get(key) for key in ('main_text', 'followup_text', 'analysis', 'check_outcomes')}
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     fields = {key: record.get(key) for key in (
         'main_text', 'followup_text', 'comment_type', 'feedback',
         'service_notes', 'review_resolution', 'review_required')}
@@ -69,6 +75,9 @@ def reply_basis(record):
 
 
 def reply_plan(record):
+    if record.get('analysis_schema') == 'negative-v1':
+        from negative import reply
+        return reply(record)
     if record.get('execution') != 'completed':
         return {'text': '', 'status': '待分析', 'source': '', 'can_copy': False,
                 'recommendation':'', 'actions':[]}
