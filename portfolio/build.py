@@ -11,7 +11,6 @@ page = (root / "frontend" / "negative.html").read_text(encoding="utf-8")
 page = page.replace('<script src="/negative.js" defer>',
                     '<script src="/replay.js" defer></script><script src="/negative.js" defer>')
 page = page.replace('id="import-open">导入评论', 'id="import-open">导入批次')
-page = page.replace('<main>', '<main><p class="batch-meta">作品集演示 · 请选择一个已保存批次。分析和回复均回放已有结果。</p>', 1)
 page = page.replace(
     '</main>',
     '<footer class="batch-meta" style="margin: 24px 0 12px">'
