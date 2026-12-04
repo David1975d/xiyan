@@ -10,6 +10,27 @@ class DiscomfortPolicyTests(unittest.TestCase):
         r['analysis']['issues'][0].update(attitude='negative',uncertainty='具体原因未知')
         r['analysis']['checks'][0].update(kind='information',missing='饮用量、个人体质及不适原因未知',action='补充饮用量与症状，确认原因')
         return r
+    def test_updated_workflow_preserves_old_states_and_routes_explicit_risks(self):
+        from negative import UPDATED_WORKFLOW, reply
+        for text in ('东西是假的，不敢用', '喝了拉肚子，还得了胃炎'):
+            r = self.row(text)
+            r['analysis'] = analysis(r)
+            self.assertEqual(state(r), 'ready')
+            r['workflow'] = UPDATED_WORKFLOW
+            self.assertEqual(state(r), 'pending_check')
+            self.assertEqual(projection(r)['check_kinds'], ['fact'])
+        for text in ('不好喝，不推荐购买', '难喝，但不是假的'):
+            r = self.row(text)
+            r['analysis'] = analysis(r)
+            r['workflow'] = UPDATED_WORKFLOW
+            self.assertEqual(state(r), 'ready')
+        r = self.row()
+        r['workflow'] = UPDATED_WORKFLOW
+        r['analysis']['checks'][0].update(kind='fact', missing='缺少乳糖含量及检测资料',
+                                          action='核对乳糖含量')
+        self.assertEqual(state(r), 'ready')
+        self.assertIn('建议先暂停饮用', reply(r)['text'])
+
     def test_simple_report_ready_without_mutating_original(self):
         r=self.row();before=copy.deepcopy(r)
         self.assertEqual(state(r),'ready')
@@ -21,6 +42,7 @@ class DiscomfortPolicyTests(unittest.TestCase):
     def test_specific_anomaly_or_promise_stays_pending(self):
         for text in ['饮用后严重腹泻，去了医院','声称无乳糖，喝后拉肚子','同批多人饮用后拉肚子']:
             self.assertEqual(state(self.row(text)),'pending_check')
+
     def test_expression_business_and_human_outcomes_preserved(self):
         r=self.row();r['analysis']['checks'][0]['kind']='expression'
         self.assertEqual(state(r),'pending_check')
@@ -95,35 +117,6 @@ class DiscomfortPolicyTests(unittest.TestCase):
         r['analysis']['issues'][0].update(topic='冲调颗粒',evidence=r['main_text'])
         r['analysis']['checks'][0].update(kind='information',missing='缺少水温、粉量与摇匀工具信息')
         self.assertEqual(state(r),'ready')
-
-    def test_triage_distinguishes_subjective_impressions_and_factual_claims(self):
-        cases = (
-            ('快递好慢，包装真丑，味道差，太贵了，这么点！', 'ready'),
-            ('我喝了两次没感觉，喝着像过期果汁一样酸', 'ready'),
-            ('太便宜不代表是假货', 'ready'),
-            ('宣传很好喝，但我不喜欢', 'ready'),
-            ('这款我用着一点效果都没有', 'ready'),
-            ('掺了水冲开，味道还是太甜', 'ready'),
-            ('此用户未填写评价内容', 'ready'),
-            ('东西是假的，不敢用', 'pending_check'),
-            ('实际称重低于包装标示', 'pending_check'),
-            ('标着净含量500克，实测不到400克', 'pending_check'),
-            ('成分和包装上写的不符', 'pending_check'),
-            ('这种蛋白粉根本无效', 'pending_check'),
-            ('有点怪怪的，而且有点成块', 'pending_check'),
-            ('粉不干，调水后有小颗粒', 'pending_check'),
-        )
-        for text, expected in cases:
-            with self.subTest(text=text):
-                r = self.row(text)
-                r['analysis'] = analysis(r)
-                before = copy.deepcopy(r)
-                self.assertEqual(state(r), expected)
-                self.assertEqual(r, before)
-                if expected == 'pending_check':
-                    item = projection(r)['check_items'][0]
-                    self.assertEqual(item['kind'], 'fact')
-                    self.assertIn(item['evidence'], text)
 
     def test_actual_ambiguity_stays_pending_but_placeholder_does_not(self):
         r = self.row('这个不对，那个也不行')

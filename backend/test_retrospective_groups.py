@@ -1,7 +1,7 @@
 import copy
 import unittest
 from negative import retrospective, report_markdown, SCHEMA, select, statistics
-from retrospective_groups import aggregate
+from retrospective_groups import aggregate, rank_against_peers
 from test_negative import analysis
 
 
@@ -25,10 +25,49 @@ class RetrospectiveGroupTests(unittest.TestCase):
         covered={rid for c in report['categories'] for rid in c['review_ids']}
         self.assertEqual(len(covered),15)
         self.assertTrue(all(c['action_suggestions'] for c in report['categories']))
-        self.assertEqual(report['categories'][0]['category_id'],'quality')
+        self.assertEqual(report['categories'][0]['category_id'],'experience')
         markdown=report_markdown(task,report)
         self.assertIn('行动建议',markdown)
-        self.assertEqual(markdown.count('\n## '),6)  # five categories plus evidence boundary
+        self.assertEqual(markdown.count('\n## '),6)
+        self.assertIn('## 品质与安全疑虑', markdown)
+
+    def test_batch_focus_ranks_frequency_and_promotes_concentrated_verification(self):
+        def ranked(labels):
+            rows = [record(str(i), label) for i, label in enumerate(labels)]
+            rows[0]['analysis']['issues'][0]['summary'] = '顾客不喜欢口味，未指称是假货'
+            repeated = copy.deepcopy(rows[0]['analysis']['issues'][0])
+            repeated.update(issue_id='i2', topic='口味太甜')
+            rows[0]['analysis']['issues'].append(repeated)
+            return retrospective({'records': rows, 'version': 1})['categories']
+
+        labels = ['口味偏淡'] * 5 + ['冲调结块'] * 4 + ['商品真伪存疑', '身体不适']
+        report = ranked(labels)
+        self.assertEqual(report[0]['category_id'], 'experience')
+        self.assertEqual([(p['problem'], p['mentioned']) for p in report[0]['core_problems']],
+                         [('口味与口感', 5), ('冲调表现', 4)])
+        self.assertEqual(report[0]['reviews'][0]['sequence'], 1)
+        self.assertNotIn('0', report[1]['review_ids'])
+        first = ranked(labels + ['称未见防伪码', '封口异常'])[0]
+        self.assertEqual(first['category_id'], 'quality')
+        self.assertEqual(first['priority'], 'check_first')
+        self.assertEqual(first['core_problems'][0]['mentioned'], 3)
+        self.assertIn('官方验证入口', first['action_suggestions'][0]['detail'])
+
+    def test_common_feedback_does_not_hide_a_repeat_problem_specific_to_the_batch(self):
+        def batch(topic):
+            labels = ['口味偏淡'] * 8 + [topic] * 4 + ['笼统不满'] * 8
+            rows = [record(str(i), label) for i, label in enumerate(labels)]
+            return retrospective({'records': rows, 'version': 1})
+
+        current = batch('客服态度差')
+        peer = batch('到货包装破损')
+        rank_against_peers(current, [peer])
+        self.assertEqual(current['categories'][0]['category_id'], 'experience')
+        rank_against_peers(current, [peer, batch('快递晚到')])
+        self.assertEqual(current['comparison_batches'], 2)
+        self.assertEqual(current['categories'][0]['category_id'], 'service')
+        self.assertIn('客服与售后处理在本批有4条', current['categories'][0]['comparison']['summary'])
+        self.assertNotIn('comparison', next(c for c in current['categories'] if c['category_id'] == 'experience'))
 
     def test_actions_follow_actual_problems_and_keep_evidence_links(self):
         gift=retrospective({'records':[record('gift','赠品未兑现')],'version':1})['categories'][0]
@@ -77,9 +116,8 @@ class RetrospectiveGroupTests(unittest.TestCase):
         rows=[record(str(i),'口味太甜') for i in range(10)]
         rows += [record('safety','身体不适'), record('praise','快递速度','positive')]
         report=retrospective({'records':rows,'version':1})
-        self.assertEqual([c['category_id'] for c in report['categories']],['quality','experience'])
-        self.assertEqual(report['categories'][0]['mentioned'],1)
-        self.assertEqual(report['categories'][0]['priority'],'check_first')
+        self.assertEqual([c['category_id'] for c in report['categories']],['experience','quality'])
+        self.assertEqual(report['categories'][1]['mentioned'],1)
         self.assertTrue(any(t['topic']=='快递速度' for t in report['topics']))
 
     def test_taste_metaphor_does_not_become_expiry_fact_and_gift_promise_is_separate(self):

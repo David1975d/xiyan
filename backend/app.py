@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -307,9 +307,15 @@ def create_app(data_dir=None, runner=None, start_worker=True):
             if task.get('analysis_schema') != 'negative-v1':
                 raise Problem(409, 'negative_schema_required', '概括列表仅适用于新版差评分析。')
             from negative import projection
-            page = [{'review_id': r['review_id'], 'execution': r['execution'],
-                     **{k:v for k,v in projection(r).items() if k != 'check_items'},
-                     'reply_confirmed': public_review(r)['reply'].get('confirmed', False)} for r in page]
+            summaries = []
+            for record in page:
+                plan = public_review(record)['reply']
+                summaries.append({
+                    'review_id': record['review_id'], 'execution': record['execution'],
+                    **{key: value for key, value in projection(record).items() if key != 'check_items'},
+                    'reply_confirmed': plan['confirmed'], 'reply_available': plan['available'],
+                })
+            page = summaries
         else:
             page = [public_review(r) for r in page]
         return {'version': task['version'], 'total': len(records), 'batch_total': len(task['records']),
@@ -331,16 +337,48 @@ def create_app(data_dir=None, runner=None, start_worker=True):
                                         changes, body.change_reason)
         return public_task(task)
 
+    def batch_retrospective(task, identity):
+        from negative import retrospective
+        from retrospective_groups import rank_against_peers
+
+        report = retrospective(task)
+        if not task.get('platform') or task['status'] != 'completed':
+            return report
+
+        def sample_key(batch):
+            return frozenset((r['main_text'], r.get('followup_text', '')) for r in batch['records'])
+
+        seen = {sample_key(task)}
+        peers = []
+        for candidate in store.list_tasks(identity):
+            if (candidate['task_id'] == task['task_id']
+                    or candidate.get('analysis_schema') != task.get('analysis_schema')
+                    or candidate.get('platform') != task['platform']
+                    or candidate.get('dataset_kind') != task.get('dataset_kind')
+                    or candidate['status'] != 'completed'):
+                continue
+            key = sample_key(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            peer = retrospective(candidate)
+            if peer['analyzed_reviews']:
+                peers.append(peer)
+            if len(peers) == 8:
+                break
+        rank_against_peers(report, peers)
+        return report
+
     @app.get('/api/tasks/{task_id}/retrospective')
     def get_retrospective(task_id: str, request: Request, format: Literal['json','markdown']='json',
                           version: int | None=None):
-        from negative import retrospective
-        task = store.get_task(owner(request), task_id)
+        identity = owner(request)
+        task = store.get_task(identity, task_id)
         if task.get('analysis_schema') != 'negative-v1':
             raise Problem(409, 'negative_schema_required', '历史批次保留原规则，未自动重分析。')
         if version is not None and version != task['version']:
             raise Problem(409, 'version_conflict', '复盘版本已变化，请刷新。')
-        report = retrospective(task)
+        report = batch_retrospective(task, identity)
         if format == 'json':
             return report
         from negative import report_markdown
@@ -376,8 +414,9 @@ def create_app(data_dir=None, runner=None, start_worker=True):
         return public_task(task)
 
     @app.post('/api/tasks/{task_id}/replies/generate-ready')
-    def generate_ready_replies(task_id: str, body: ResumeInput, request: Request):
-        task, count = service.generate_ready_reply_group(owner(request, True), task_id, body.version)
+    def generate_ready_replies(task_id: str, body: ResumeInput, request: Request,
+                               offset: int | None = Query(None, ge=0)):
+        task, count = service.generate_ready_reply_group(owner(request, True), task_id, body.version, offset)
         return {**public_task(task), 'generated_count':count}
 
     @app.post('/api/tasks/{task_id}/replies/adopt-praise')
@@ -421,7 +460,8 @@ def create_app(data_dir=None, runner=None, start_worker=True):
         if task.get('analysis_schema') == 'negative-v1':
             from negative import retrospective, select
             records = select(task['records'], q, processing_state, topic) if scope == 'filtered' else task['records']
-            report = retrospective(task, records)
+            if format == 'json':
+                report = batch_retrospective(task, identity) if scope == 'all' else retrospective(task, records)
             task = {**task, 'records': records}
             if scope == 'filtered':
                 ids = {r['review_id'] for r in records}

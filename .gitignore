@@ -31,9 +31,4 @@ tmp/
 design/layout-preview/
 *.lnk
 
-# Internal working documents are kept locally
-AGENTS.md
-迭代记录.md
-README-local.md
-PRD-v*.md
-*.tmp
+/portfolio-dist/

@@ -57,6 +57,7 @@ def classify(topic, item):
 def action_suggestions(cores, evidence):
     """Evidence-selected operational proposals; never assert unverified causes."""
     plans = {
+        '真伪、验码与密封核验': ('整理与质疑逐项对应的核验材料', '按评论线索分别核对：缺码或扫码失败查官方验证入口及该规格的编码规则；包装差异查品牌方的版本资料和货源凭证；疑似开封核对封口标准、到货照片与订单。运营把可共享的证据和受理入口交给客服，异常件单独登记。', '逐条记录对应材料、尚缺信息和处理结果。'),
         '口味与口感': ('把口味差异落实到具体SKU', '将负面口感按口味和规格整理，区分偏甜、偏酸、异味与单纯不合口味。下一步在商品页补充可验证的风味描述和甜度预期；若同一口味反复出现相似反馈，再安排同批次留样对照，不能仅凭比喻认定变质。', '跟踪同口味相似投诉是否重复出现，以及风味说明调整后是否仍存在预期落差。'),
         '冲调表现': ('把冲调问题转成可复现的使用测试', '对气泡、颗粒、结块分别记录水温、粉水比例、摇匀方式与静置时间；依照该产品说明复现，再判断是指引缺失还是需要进一步排查。商品页和包装应优先补齐用户实际卡住的操作步骤，不能用热水是否凝结直接判断真假。', '保留复现条件与结果，比较补充指引后相同问题的反馈变化。'),
         '使用体验与效果预期': ('收紧效果承诺，说明适用条件', '将“没有效果”和一般体验不佳分开；对效果反馈补齐使用时长、用量与预期目标，核对页面是否给出过强暗示。下一步修改无法被现有资料支持的效果描述，明确观察条件，避免向单个用户保证增肌或增重结果。', '检查效果相关投诉的具体落差及页面承诺是否一致，而非只统计差评减少。'),
@@ -75,8 +76,7 @@ def action_suggestions(cores, evidence):
         name=core['problem']; title, change, measure=plans[name]
         examples=[]
         for item in evidence:
-            if (classify(item['fine_topic'], {'summary':'', 'object':''})[1]==name
-                    and item['fine_topic'] not in examples):
+            if item['core_problem'] == name and item['fine_topic'] not in examples:
                 examples.append(item['fine_topic'])
         observed='、'.join(examples[:3]) or name
         result.append({'title':title,
@@ -85,7 +85,7 @@ def action_suggestions(cores, evidence):
     return result
 
 
-def aggregate(topics):
+def aggregate(topics, *, prioritize=True):
     buckets = {}
     for topic in topics:
         for item in topic['evidence']:
@@ -96,6 +96,10 @@ def aggregate(topics):
                     any(word in topic['topic'] for word in ('尚未试用','尚未开封','评价真实性说明'))):
                 continue
             key, core = classify(topic['topic'], item)
+            if prioritize and core != '身体不适自述' and any(word in topic['topic'] for word in (
+                    '真伪', '真假', '假货', '假粉', '防伪码', '无法扫描', '扫码失败',
+                    '封膜', '密封', '封口', '疑似拆封', '疑似开封')):
+                key, core = 'quality', '真伪、验码与密封核验'
             bucket = buckets.setdefault(key, {'category_id': key, 'title': GROUPS[key][0],
                 'review_ids': set(), 'negative_ids': set(), 'pending_ids': set(), 'checked_ids': set(),
                 'core': {}, 'evidence': [], 'fine_topics': set(), 'manual_actions': {}})
@@ -109,13 +113,21 @@ def aggregate(topics):
             checks = item['checks']
             if any(not c['closed'] for c in checks): bucket['pending_ids'].add(rid)
             elif checks: bucket['checked_ids'].add(rid)
-            bucket['evidence'].append({**item, 'fine_topic': topic['topic']})
+            bucket['evidence'].append({**item, 'fine_topic': topic['topic'], 'core_problem': core})
     result = []
+    verification = '真伪、验码与密封核验'
+    highest_core_count = max((len(ids) for key, bucket in buckets.items() if key != 'other'
+                              for ids in bucket['core'].values()), default=0)
     for key, bucket in buckets.items():
         cores = sorted([{'problem': name, 'mentioned': len(ids), 'review_ids': sorted(ids)}
                         for name, ids in bucket['core'].items()], key=lambda c: (-c['mentioned'], c['problem']))
+        verification_count = len(bucket['core'].get(verification, ()))
+        needs_priority = verification_count >= 3 and 2 * verification_count >= highest_core_count
+        if not prioritize:
+            needs_priority = key == 'quality' and bool(bucket['negative_ids'] or bucket['pending_ids'])
+        if prioritize and needs_priority:
+            cores.sort(key=lambda c: c['problem'] != verification)
         names = '、'.join(c['problem'] for c in cores[:3])
-        needs_priority = key == 'quality' and bool(bucket['negative_ids'] or bucket['pending_ids'])
         result.append({'category_id': key, 'title': bucket['title'], 'mentioned': len(bucket['review_ids']),
             'negative': len(bucket['negative_ids']), 'pending_check': len(bucket['pending_ids']),
             'checked': len(bucket['checked_ids'] - bucket['pending_ids']),
@@ -125,5 +137,49 @@ def aggregate(topics):
             'action_suggestions': action_suggestions(cores, bucket['evidence']),
             'fine_topics': sorted(bucket['fine_topics']), 'evidence': bucket['evidence'],
             'manual_actions': list(bucket['manual_actions'].values())})
-    result.sort(key=lambda c: (c['priority'] != 'check_first', -c['negative'], -c['mentioned'], c['category_id']))
+    result.sort(key=lambda c: ((prioritize and c['category_id'] == 'other'), c['priority'] != 'check_first',
+                               -c['negative'], -c['mentioned'], c['category_id']))
     return result
+
+
+def rank_against_peers(report, peers):
+    # Pooled comparison counts each analyzed review once per category or core problem.
+    total = sum(peer['analyzed_reviews'] for peer in peers)
+    if len(peers) < 2 or not total or not report['analyzed_reviews']:
+        return
+    report['comparison_batches'] = len(peers)
+    current_total = report['analyzed_reviews']
+    peer_counts = {}
+    for peer in peers:
+        for category in peer['categories']:
+            category_id = category['category_id']
+            key = (category_id, None)
+            peer_counts[key] = peer_counts.get(key, 0) + category['negative']
+            for core in category['core_problems']:
+                key = (category_id, core['problem'])
+                peer_counts[key] = peer_counts.get(key, 0) + core['mentioned']
+
+    def difference(count, baseline):
+        return count / current_total - baseline / total
+
+    for category in report['categories']:
+        category_id = category['category_id']
+        if category_id == 'other':
+            continue
+        signals = [(category['negative'], None),
+                   *((core['mentioned'], core['problem']) for core in category['core_problems'])]
+        count, problem = max(signals, key=lambda s: difference(
+            s[0], peer_counts.get((category_id, s[1]), 0)) if s[0] >= 3 else -1)
+        baseline = peer_counts.get((category_id, problem), 0)
+        excess = difference(count, baseline)
+        if count >= 3 and 20 * (count * total - baseline * current_total) >= current_total * total:
+            label = problem or category['title']
+            category['comparison'] = {
+                'excess': excess,
+                'summary': (f'{label}在本批有{count}条，占{count/current_total:.0%}；'
+                            f'其余{len(peers)}批合计占{baseline/total:.0%}。'),
+            }
+
+    report['categories'].sort(key=lambda c: (
+        c['category_id'] == 'other', -c.get('comparison', {}).get('excess', 0),
+        -c['negative'], -c['mentioned'], c['category_id']))

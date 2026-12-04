@@ -110,25 +110,6 @@ class NegativeBackendTests(unittest.TestCase):
         return {'check_id': 'c1', 'result': result, 'conclusion': '已确认所指为正装',
                 'evidence': '合成测试中客服澄清记录', **extra}
 
-    def test_policy_fact_check_is_filterable_and_reviewable_without_changing_analysis(self):
-        self.create(rows='R1,东西是假的，不敢用\nR2,味道太甜')
-        pending = self.client.get(self.base + '/reviews?processing_state=pending_check&check_kind=fact').json()
-        self.assertEqual([r['review_id'] for r in pending['records']], ['R1'])
-        row = pending['records'][0]
-        original = copy.deepcopy(row['model_analysis'])
-        self.assertEqual(original['checks'], [])
-        item = row['check_items'][0]
-        self.assertEqual(item['source'], 'triage_policy')
-        self.assertEqual(self.process('R1', check_updates=[{
-            'check_id': item['check_id'], 'result': 'unresolved',
-            'conclusion': '保留真伪疑虑，尚缺核查依据。', 'review_scope': 'model_interpretation',
-        }]).status_code, 200)
-        row = self.client.get(self.base + '/reviews/R1').json()['record']
-        self.assertEqual(row['processing_state'], 'checked')
-        self.assertEqual(row['model_analysis'], original)
-        feedback = self.client.get(self.base + '/review-feedback').json()
-        self.assertEqual(feedback['entries'][0]['judgment_source'], 'triage_policy')
-
     def test_current_review_form_without_evidence_and_with_scope_saves(self):
         self.create()
         original=copy.deepcopy(self.records()[1]['model_analysis'])
@@ -188,6 +169,13 @@ class NegativeBackendTests(unittest.TestCase):
         self.assertEqual(result.json()['generated_count'], 0)
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.records()[0]['reply']['text'], '人工修改')
+        result = self.client.post(endpoint + '?offset=0', json={'version': self.task()['version']})
+        self.assertEqual(result.json()['generated_count'], 2)
+        self.assertEqual(calls[-1], ['R1', 'R2'])
+        self.assertNotEqual(self.records()[0]['reply']['text'], '人工修改')
+        result = self.client.post(endpoint + '?offset=2', json={'version': self.task()['version']})
+        self.assertEqual(result.json()['generated_count'], 0)
+        self.assertEqual(len(calls), 2)
 
     def test_versioned_pipeline_immutable_original_and_legacy_fields(self):
         self.create()
@@ -197,6 +185,9 @@ class NegativeBackendTests(unittest.TestCase):
         self.assertEqual(rows[0]['feedback'], [])
         self.assertEqual(rows[0]['model_analysis'], rows[0]['analysis'])
         self.assertEqual(rows[0]['reply']['source'], '模型推荐')
+        self.assertTrue(rows[0]['reply']['available'])
+        self.assertFalse(rows[0]['reply']['confirmed'])
+        self.assertFalse(rows[1]['reply']['available'])
         self.assertEqual(self.task()['statistics']['negative_analysis']['processing_states'],
                          {'ready': 2, 'pending_check': 1, 'checked': 0, 'incomplete': 0})
         self.assertEqual(self.runner.calls, ['R1', 'WAIT1', 'R2'])
@@ -403,7 +394,6 @@ class NegativeBackendTests(unittest.TestCase):
         empty = self.client.get(self.base + '/export?scope=filtered&q=没有命中&format=json').json()
         self.assertEqual(empty['records'], [])
 
-    @unittest.skipUnless((Path(__file__).resolve().parents[1] / "samples/douyin-video-2026-10-28/analysis-2026-10-29/analysis.json").is_file(), "Requires the excluded local legacy sample")
     def test_legacy_mode_retrospective_not_fabricated_and_archiving_reuses_store(self):
         self.create()
         # A legacy sample stays legacy, never queues a paid migration.
@@ -469,11 +459,42 @@ class NegativeAdapterTests(unittest.TestCase):
                 payload = invoke.call_args.args[1]
                 prompt = payload['instructions'] if protocol == 'responses' else payload['messages'][0]['content']
                 self.assertIn('不限定四维', prompt)
+                self.assertEqual(settings['reply_style'], 'direct-v1')
+                self.assertTrue(prompt.endswith(runner.direct_reply_prompt()))
                 self.assertEqual(result['analysis']['summary'], '用户对口感不满')
             with patch.object(pilot, 'invoke') as invoke:
                 with self.assertRaises(ModelFailure):
                     runner.analyze(review, {'settings': {**settings, 'prompt_sha256': 'changed'}, 'product_scope': '测试'})
                 invoke.assert_not_called()
+
+
+    def test_direct_reply_style_applies_to_reply_only_with_or_without_triage_workflow(self):
+        runner = PilotRunner()
+        config = {'api_key': 'fake-unit-only', 'api_format': 'chat_completions', 'model': 'stub-only',
+                  'max_tokens': 2800, 'json_mode': True, 'stream': False}
+        runner.load = lambda: (config, 'legacy prompt', {'model': 'stub-only'})
+        output = '很抱歉这次酸奶味偏酸。我们会把您的反馈纳入口味改进参考。'
+        response = {'choices': [{'finish_reason': 'stop', 'message': {
+            'content': json.dumps({'R': output}, ensure_ascii=False)}}]}
+        for workflow in ('', 'complaint-triage-v5'):
+            review = {'review_id': 'R', 'main_text': '酸奶味太酸', 'workflow': workflow}
+            with self.subTest(workflow=workflow), patch.object(pilot, 'invoke', return_value=response) as invoke:
+                replies, _ = runner.generate_replies([review])
+                prompt = invoke.call_args.args[1]['messages'][0]['content']
+                self.assertTrue(prompt.endswith(runner.direct_reply_prompt()))
+                self.assertEqual(replies, {'R': output})
+
+    def test_existing_negative_task_retains_its_frozen_prompt(self):
+        runner = PilotRunner()
+        runner.load = lambda: ({'max_tokens': 1200}, 'legacy prompt', {'model': 'stub-only'})
+        for updated in (False, True):
+            with self.subTest(updated=updated):
+                _, old_prompt, old_settings = runner.load_for(SCHEMA, updated=updated, direct_reply=False)
+                task = {'analysis_schema': SCHEMA, 'settings': old_settings}
+                self.assertEqual(runner.prepare_existing(task), old_settings)
+                self.assertEqual(runner.load_for_task(task)[1], old_prompt)
+                self.assertNotIn('reply_style', old_settings)
+                self.assertNotEqual(runner.prepare()['prompt_sha256'], old_settings['prompt_sha256'])
 
 
 if __name__ == '__main__':

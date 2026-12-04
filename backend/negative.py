@@ -130,37 +130,8 @@ def check_closed(check, outcomes, basis):
                (outcome.get('boundary_accepted') is True and bool(outcome.get('handling_boundary')))))))
 
 
-CHECK_POLICY = 'complaint-triage-v4'
+CHECK_POLICY = 'complaint-triage-v3'
 
-# Match factual allegations in the quoted review, never inferred model topics.
-PRODUCT_ASSERTION = re.compile(
-    r'(?<!像)(?:买到|疑似|怀疑是|感觉是|称是)?假货|[是买到]假的(?:$|[吧啊！!。])|^假的[吧吗？?！!。]*$'
-    r'|以次充好|掺假|掺(?:了|入)?(?:违禁物|杂质|淀粉|糖精)|配料造假|成分造假|虚标|短斤缺两|缺斤少两'
-    r'|冒充(?:正品|蛋白粉)|用.{1,12}冒充|(?:净含量|蛋白质含量|成分|配料).{0,12}(?:不足|没有|不符|对不上|作假|造假)'
-    r'|(?:实际|实测).{0,15}(?:少于|低于).{0,15}(?:标称|标示|标注|承诺)'
-    r'|(?:标称|标示|标注|标着|包装写着|宣传|号称|承诺).{0,18}(?:净含量|含量|配料|成分|效果|增肌|减重|无乳糖|零乳糖).{0,18}(?:实际|测出来|实测|根本|不符|对不上|却)'
-    r'|(?:自称|宣称|宣传|号称|广告说).{0,18}(?:效果|增肌|减重|无乳糖|零乳糖).{0,12}(?:是假的|不实|无效)'
-    r'|(?:产品|商品|东西|这款|这粉|蛋白粉).{0,8}(?:质量(?:差|不好|有问题|不合格)|不达标)'
-    r'|^质量(?:差|不好|有问题|不合格)(?:[！!。？?]+)?$'
-    r'|(?:引起|导致|造成)(?:了)?(?:胃炎|中毒|过敏|食物中毒|肠炎)'
-)
-PRODUCT_EFFICACY = re.compile(
-    r'(?:产品|商品|东西|这款|这粉|蛋白粉).{0,8}(?:根本无效|完全无效|没一点效果|一点效果都没有|根本没效果)'
-)
-LABEL_MEASUREMENT = re.compile(
-    r'(?:标称|标示|标注|标着|包装写着).{0,20}(?:净含量|含量|克|毫升|kg|克重).{0,18}'
-    r'(?:实测|实际称重|称出来|称了).{0,12}(?:不到|不足|少了|低于|只有)'
-)
-PRODUCT_ANOMALY = re.compile(
-    r'发霉|霉点|有异物|有虫|长虫|已经变质|已经过期|封口.{0,4}(?:打开|破损|被拆)'
-    r'|(?:都是|满是|满满的).{0,3}颗粒.{0,8}(?:根本|完全|怎么都).{0,3}(?:摇|冲|搅).{0,2}(?:不匀|不开|不了)'
-    r'|一股怪味|[汽气](?:泡)?还挺多|(?:怪怪的|怪味|异味).{0,12}(?:成块|结块)'
-    r'|粉不干.{0,12}颗粒|(?:喝|饮用).{0,12}膝盖不舒服'
-)
-FIGURATIVE_OR_NEGATED = re.compile(
-    r'(?<!感觉)不像|像是?.{0,9}(?:过期|农药|假货|发霉)|未见|没有(?:发霉|异物|过期|变质)'
-    r'|(?:不代表|不是|并非|不是说|没有说|不能说)(?:是|有)?(?:假货|假的|质量差|产品有问题|已过期)'
-)
 PLACEHOLDER = re.compile(r'(?:此|该)?用户未填写(?:评价|评论)(?:内容)?[。！!\s]*')
 CLEAR_EXPERIENCE = re.compile(
     r'不好喝|太甜|太苦|太酸|难以下咽|太贵|真贵|不便宜|性价比(?:低|不高)'
@@ -171,43 +142,6 @@ CLEAR_EXPERIENCE = re.compile(
 )
 MEANING_GAP = re.compile(r'指代|句意|时长表述|所指对象|多种解释|(?:无法|不能|不确定).{0,8}(?:含义|诉求|对象|态度)')
 
-
-
-def product_fact_checks(analysis, outcomes):
-    # Keep or add one evidence-backed fact check per issue.
-    checks = {}
-    existing = analysis.get('checks', [])
-    used_ids = {c['check_id'] for c in existing}
-    for issue in analysis.get('issues', []):
-        evidence = issue['evidence']
-        sentences = re.split(r'[。；;！？!?\n]+', evidence)
-        clauses = [clause.strip() for sentence in sentences for clause in re.split(r'[，,]', sentence)]
-        asserted = any(
-            not FIGURATIVE_OR_NEGATED.search(clause)
-            and (PRODUCT_ASSERTION.search(clause)
-                 or (PRODUCT_EFFICACY.search(clause) and not re.search(r'我|对我|个人|自己', clause)))
-            for clause in clauses
-        ) or any(LABEL_MEASUREMENT.search(sentence) for sentence in sentences)
-        # A concrete combination such as odd taste plus clumps can span a comma.
-        anomaly = any(PRODUCT_ANOMALY.search(sentence) and not FIGURATIVE_OR_NEGATED.search(sentence)
-                      for sentence in sentences)
-        if not asserted and not anomaly:
-            continue
-        related = [c for c in existing if c['issue_id'] == issue['issue_id'] and c['kind'] in ('fact', 'information')]
-        prior = next((c for c in related if c['kind'] == 'fact' or c['check_id'] in outcomes), None)
-        if prior:
-            checks[prior['check_id']] = prior
-            continue
-        cid = related[0]['check_id'] if related else 'policy_fact_' + hashlib.sha256(issue['issue_id'].encode()).hexdigest()[:20]
-        while not related and cid in used_ids:
-            cid += '_'
-        used_ids.add(cid)
-        checks[cid] = {'check_id': cid, 'issue_id': issue['issue_id'], 'kind': 'fact',
-                       'stage': issue['stage'], 'evidence': evidence, 'source': 'triage_policy',
-                       'missing': '原文涉及产品本身的事实质疑或具体异常，现有材料不足以确认。',
-                       'action': '按所指商品与问题核对对应的包装标示、批次或可用的检测资料。',
-                       'impact': '决定能否确认所述事实以及回复中可说明的内容。'}
-    return checks
 
 
 def optional_discomfort_checks(record):
@@ -240,6 +174,15 @@ def routine_followup_checks(record):
     for c in a.get('checks',[]):
         if c['check_id'] in record.get('check_outcomes',{}):continue
         issue=issues[c['issue_id']];missing=c['missing']
+        if (record.get('workflow') == UPDATED_WORKFLOW and c['kind'] == 'information'
+                and re.search(r'结(?:成)?块', c['evidence']) and re.search(r'开封|原包装', missing)
+                and re.search(r'分装|便携', missing)):
+            continue
+        if (record.get('workflow') == UPDATED_WORKFLOW and c['kind'] == 'information'
+                and re.search(r'若[^；。]+[；。]\s*若', c['impact'])
+                and re.search(r'首次|哪[一款个批]|是否|时点|何时|开始|出现在哪', missing)):
+            # Keep a concrete missing fact when its two answers lead to different handling.
+            continue
         # A request for generic details does not block an otherwise clear personal reaction.
         if (c['kind'] == 'information' and CLEAR_EXPERIENCE.search(c['evidence'])
                 and not MEANING_GAP.search(missing)):
@@ -273,6 +216,40 @@ def routine_followup_checks(record):
     return optional
 
 
+UPDATED_WORKFLOW = 'complaint-triage-v5'
+AUTHENTICITY_CLAIM = re.compile(
+    r'(?<!像)(?<!不像)(?<!不是)(?<!并非)(?<!代表)假货|(?:是|疑似|怀疑|买到)(?:了)?假的|假的[吧吗]|^假的[。！!？?]*$'
+)
+HEALTH_ESCALATION = re.compile(r'胃炎|肠炎|中毒|便血|住院|就医|去了医院')
+ROUTINE_LACTOSE = re.compile(r'乳糖不耐受|腹泻|拉肚子')
+
+
+def updated_review_checks(record, issues, checks, optional):
+    for stage, field in (('main', 'main_text'), ('followup', 'followup_text')):
+        original = record.get(field) or ''
+        for pattern, key, reason, action in (
+            (AUTHENTICITY_CLAIM, 'authenticity', '评价质疑商品真伪。', '客服核对所购规格及可用的溯源资料。'),
+            (HEALTH_ESCALATION, 'health', '评价提到需要进一步跟进的健康情况。', '转客服跟进用户描述和现有售后记录。'),
+        ):
+            sentences = re.split(r'[，,。！？；\n]+', original)
+            evidence = next((part.strip() for part in sentences
+                             if pattern.search(part) and not re.search(r'不像|不是(?:假货|假的)|不代表|并非(?:假货|假的)|像假货|没有(?:胃炎|肠炎|便血|就医|住院)', part)), '')
+            if not evidence or not issues:
+                continue
+            issue = next((i for i in issues if i['stage'] == stage and pattern.search(i['evidence'])), issues[0])
+            existing = next((c for c in checks if c['stage'] == stage and c['kind'] == 'fact'
+                             and pattern.search(c['evidence'])), None)
+            if existing:
+                optional.discard(existing['check_id'])
+                continue
+            identifier = f'workflow_{key}_{stage}'
+            if any(c['check_id'] == identifier for c in checks):
+                continue
+            checks.append(dict(check_id=identifier, issue_id=issue['issue_id'], kind='fact',
+                               stage=stage, evidence=evidence, missing=reason, action=action,
+                               impact='决定回复可以确认的范围和后续跟进方式。', source='triage_policy'))
+
+
 def effective_analysis(record):
     a=copy.deepcopy(record.get('analysis') or {})
     discomfort=optional_discomfort_checks(record)
@@ -280,14 +257,41 @@ def effective_analysis(record):
     optional = discomfort | routine_followup_checks(record)
     original = ' '.join(record.get(key) or '' for key in ('main_text', 'followup_text')).strip()
     checks = a.get('checks', [])
+    if record.get('workflow') == UPDATED_WORKFLOW:
+        for check in checks:
+            concern = check['missing'] + check['action']
+            if (check['check_id'] not in outcomes and check['kind'] != 'expression'
+                    and ROUTINE_LACTOSE.search(check['evidence']) and '乳糖' in concern
+                    and not re.search(r'无乳糖|零乳糖|不含乳糖|标称|承诺|宣传|异常|同批|多人|胃炎|就医|便血', original)
+                    and not re.search(r'赠品|发货|退款|赔偿|宣传|承诺', concern)):
+                optional.add(check['check_id'])
+        updated_review_checks(record, a.get('issues', []), checks, optional)
+        for stage, field in (('main', 'main_text'), ('followup', 'followup_text')):
+            clause = next((part.strip() for part in re.split(r'[，,。！？；\n]+', record.get(field) or '')
+                           if re.search(r'临期|(?:快|将|即将|马上)(?:要)?过期', part)
+                           and not re.search(r'像|比喻|不是|不算|没到临期|临期酸味', part)), '')
+            dates = re.findall(r'(?:[0-9]{1,2}|[一二三四五六七八九十两]+)月(?:[0-9]{1,2}[日号])?', original)
+            remaining = re.search(r'(?:还剩|剩余|距到期|还有)[^，。]{0,10}(?:天|周|个月)', original)
+            if not clause or len(dates) >= 2 or remaining or not a.get('issues'):
+                continue
+            issue = next((i for i in a['issues'] if i['stage'] == stage
+                          and re.search(r'临期|过期|日期|保质期', i['topic']+' '+i['evidence'])), a['issues'][0])
+            prior = next((c for c in checks if c['issue_id'] == issue['issue_id'] and c['kind'] == 'information'), None)
+            if prior:
+                optional.discard(prior['check_id'])
+                continue
+            identifier = f'workflow_expiry_{stage}'
+            if any(c['check_id'] == identifier for c in checks):
+                continue
+            checks.append(dict(check_id=identifier, issue_id=issue['issue_id'], kind='information',
+                               stage=stage, evidence=clause, missing='评价未给出足以计算购买时剩余保质期的日期。',
+                               action='优先查看订单日期及商品标示的到期日。仅补充无法从后台取得的日期。',
+                               impact='确认购买时剩余保质期后，才能按适用口径判断是否临期。', source='triage_policy'))
     placeholder = PLACEHOLDER.fullmatch(original)
     if placeholder:
         optional.update(c['check_id'] for c in checks if c['check_id'] not in outcomes)
-    required = product_fact_checks(a, outcomes)
-    optional.difference_update(required)
     a['followup_checks'] = [] if placeholder else [c for c in checks if c['check_id'] in optional]
-    remaining_checks = [required.pop(c['check_id'], c) for c in checks if c['check_id'] not in optional]
-    a['checks'] = remaining_checks + list(required.values())
+    a['checks'] = [c for c in checks if c['check_id'] not in optional]
     if not optional:return a
     removed = {c['issue_id'] for c in checks if c['check_id'] in discomfort and c['check_id'] in optional}
     remaining={c['issue_id'] for c in a['checks']}
@@ -331,7 +335,7 @@ def projection(record):
     outcomes, basis = record.get('check_outcomes', {}), analysis_basis(record)
     code = state(record)
     return {'analysis_schema': SCHEMA, 'processing_state': code,
-            'processing_label': STATES.get(code, '未完成分析'), 'check_policy': CHECK_POLICY,
+            'processing_label': STATES.get(code, '未完成分析'), 'check_policy': record.get('workflow', CHECK_POLICY),
             'check_kinds': list(dict.fromkeys(c['kind'] for c in analysis.get('checks', []) if not check_closed(c, outcomes, basis))),
             'summary': analysis.get('summary', ''), 'handling_hint': analysis.get('handling_hint', ''),
             'problem_tags': list(dict.fromkeys(i['topic'] for i in analysis.get('issues', []))),
@@ -378,6 +382,13 @@ def diarrhea_reply_template(record):
     original = ' '.join(record.get(key) or '' for key in ('main_text', 'followup_text'))
     issues = (record.get('analysis') or {}).get('issues', [])
     pattern = r'腹泻|拉肚子|拉稀'
+    if record.get('workflow') == UPDATED_WORKFLOW and (
+        HEALTH_ESCALATION.search(original)
+        or AUTHENTICITY_CLAIM.search(original)
+        or any(i.get('attitude') in ('negative', 'unclear')
+               and not re.search(pattern, i.get('topic', '')) for i in issues)
+    ):
+        return None
     if any(re.search(pattern, issue.get('topic', '')) and
            (re.search(pattern, original) or '乳糖不耐受' in original)
            for issue in issues if issue.get('attitude') in ('negative', 'unclear')):
@@ -409,6 +420,7 @@ def reply(record):
                       '待核查后回复' if not ready else '已确认回复' if confirmed else
                       '已保存' if saved else '回复草稿就绪',
             'stale': stale, 'confirmed': confirmed, 'can_copy': ready and not stale,
+            'available': confirmed or bool(code == 'ready' and not stale and (saved or recommendation).strip()),
             'can_copy_recommendation': code != 'incomplete',
             'can_adopt_praise': False,
             'options': [{'label': '推荐回复', 'text': recommendation}] if recommendation else []}
@@ -419,7 +431,7 @@ def topic_key(label):
     return re.sub(r'\s+', '', label).casefold()
 
 
-def retrospective(task, records=None):
+def retrospective(task, records=None, *, prioritize=True):
     records = task['records'] if records is None else records
     topics = {}
     valid = [r for r in records if is_negative(r) and state(r) != 'incomplete']
@@ -470,7 +482,7 @@ def retrospective(task, records=None):
         result.append(topic)
     result.sort(key=lambda t: (-t['mentioned'], t['topic']))
     from retrospective_groups import aggregate
-    categories = aggregate(result)
+    categories = aggregate(result, prioritize=prioritize)
     positions = {r['review_id']: i+1 for i,r in enumerate(task['records'])}
     for category in categories:
         members = set(category['review_ids'])
@@ -503,7 +515,7 @@ def select(records, query='', processing_state=None, topic=None, check_kind=None
     category_ids = None
     if topic and topic.startswith('category:'):
         key = topic.split(':', 1)[1]
-        report = retrospective({'records': records, 'version': 0})
+        report = retrospective({'records': records, 'version': 0}, prioritize=False)
         category_ids = {rid for c in report['categories'] if c['category_id'] == key for rid in c['review_ids']}
     def matches(record):
         p = projection(record) if is_negative(record) else {}
@@ -565,7 +577,7 @@ def review_feedback(records):
 def statistics(records):
     states = {name: sum(state(r) == name for r in records if is_negative(r))
               for name in ('ready', 'pending_check', 'checked', 'incomplete')}
-    report = retrospective({'records': records, 'version': 0})
+    report = retrospective({'records': records, 'version': 0}, prioritize=False)
     return {'analysis_schema': SCHEMA, 'processing_states': states,
             'review_feedback': {k:v for k,v in review_feedback(records).items() if k!='entries'},
             'issue_items': sum(len((r.get('analysis') or {}).get('issues', [])) for r in records if is_negative(r)),
@@ -603,8 +615,12 @@ def report_markdown(task, report):
     lines = ['# 本批差评复盘', '', f'批次：{task["task_id"]}；版本：{task["version"]}。',
              f'有效分析{report["analyzed_reviews"]}条／共{report["total_reviews"]}条。', '',
              '本报告由已有问题与人工核查聚合，无额外模型调用。', '']
-    for category in report['categories']:
+    for index, category in enumerate(report['categories']):
         lines.extend(['## ' + category['title'], '', quote(category['summary']), ''])
+        if index == 0:
+            lines.extend(['优先核对验证材料。' if category['priority'] == 'check_first' else '本批重点。', ''])
+        if category.get('comparison'):
+            lines.extend([category['comparison']['summary'], ''])
         lines.append('### 核心问题')
         for core in category['core_problems']:
             lines.append('- ' + core['problem'] + '：' + str(core['mentioned']) + '条评论')

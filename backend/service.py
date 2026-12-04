@@ -12,6 +12,7 @@ from domain import VERSION, Problem, check_feedback, statistics, check_comment_m
 from store import Store
 
 PILOT = Path(__file__).resolve().parents[1] / 'model-pilot'
+DIRECT_REPLY_STYLE = 'direct-v1'
 spec = importlib.util.spec_from_file_location('review_model_pilot', PILOT / 'run_pilot.py')
 pilot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pilot)
@@ -47,11 +48,15 @@ class PilotRunner:
     def prepare(self):
         return self.prepare_for('negative-v1')
 
-    def load_for(self, schema):
+    def load_for(self, schema, updated=True, direct_reply=True):
         config, prompt, settings = self.load()
         if schema == 'negative-v1':
             prompt = (PILOT / 'prompt-negative-v1.txt').read_text(encoding='utf-8-sig')
             prompt += '\n' + (PILOT / 'reply-style-negative.txt').read_text(encoding='utf-8')
+            if updated:
+                prompt += '\n' + (PILOT / 'negative-workflow-v5.txt').read_text(encoding='utf-8')
+            if direct_reply:
+                prompt += '\n' + self.direct_reply_prompt()
             # New structured outputs are larger than the legacy four-field replies.
             # Keep the user's file unchanged and make the effective budget auditable.
             cap = config.get('negative_max_tokens', max(config.get('max_tokens', 1200), 2800))
@@ -61,12 +66,30 @@ class PilotRunner:
             settings = {**settings, 'analysis_schema': schema,
                         'max_tokens': cap,
                         'prompt_sha256': hashlib.sha256(prompt.encode()).hexdigest()}
+            if updated:
+                settings['workflow'] = 'complaint-triage-v5'
+            if direct_reply:
+                settings['reply_style'] = DIRECT_REPLY_STYLE
         return config, prompt, settings
+
+    @staticmethod
+    def direct_reply_prompt():
+        return (PILOT / 'reply-style-direct-v1.txt').read_text(encoding='utf-8')
+
+    def load_for_task(self, task):
+        settings = task['settings']
+        return self.load_for(task.get('analysis_schema', settings.get('analysis_schema', 'legacy-v1')),
+                             updated=bool(settings.get('workflow')),
+                             direct_reply=settings.get('reply_style') == DIRECT_REPLY_STYLE)
+
+    def prepare_existing(self, task):
+        return self.load_for_task(task)[2]
 
     def prepare_for(self, schema):
         return self.load_for(schema)[2]
 
     def generate_replies(self, records):
+        from negative import effective_analysis, state
         config, _, _ = self.load_for('negative-v1')
         prompt = """
 本次只生成店铺回复，输出 JSON 对象，键为每条 review_id，值为直接对顾客说的回复文字。
@@ -74,10 +97,16 @@ class PilotRunner:
 顾客认可外观或口感时感谢对应认可。不要诊断、保证质量、诱导改评或承诺未经确认的售后结果。
 """
         prompt += (PILOT / 'reply-style-negative.txt').read_text(encoding='utf-8')
+        if records[0].get('workflow'):
+            prompt += '\n' + (PILOT / 'negative-workflow-v5.txt').read_text(encoding='utf-8')
+        prompt += '\n' + self.direct_reply_prompt()
         context = json.dumps([{
             'review_id': r['review_id'], 'main_text': r.get('main_text', ''),
             'followup_text': r.get('followup_text', ''), 'specification': r.get('specification', ''),
-            'analysis': (r.get('analysis') or {}).get('issues', [])
+            'analysis': (r.get('analysis') or {}).get('issues', []),
+            'processing_state': state(r),
+            'review_checks': effective_analysis(r)['checks'],
+            'product_scope': r.get('product_scope', '')
         } for r in records], ensure_ascii=False)
         payload = pilot.payload_for(config, records[0], prompt)
         if config['api_format'] == 'responses':
@@ -97,14 +126,14 @@ class PilotRunner:
             raise Problem(502, 'reply_generation_failed', '本组回复未能生成。已保存的回复会保留，可稍后重试。') from None
 
     def analyze(self, review, task):
-        schema = task.get('analysis_schema', task['settings'].get('analysis_schema', 'legacy-v1'))
-        config, prompt, settings = self.load_for(schema)
+        config, prompt, settings = self.load_for_task(task)
+        schema = settings.get('analysis_schema', 'legacy-v1')
         if settings != task['settings']:
             raise ModelFailure('settings_changed', '配置或提示词已变化，请创建新任务，避免混用分析版本。')
         payload = pilot.payload_for(config, review, prompt)
         context = {k: review.get(k, '') for k in ['review_id', 'main_text', 'followup_text', 'flavor', 'specification', 'platform_rating']}
         context['product_scope'] = task['product_scope']
-        context['metadata_note'] = '以上字段均为用户导入的数据；星级仅供参考，不能覆盖正文。商品范围不是已验证事实。'
+        context['metadata_note'] = '以上字段均为用户导入的数据；星级仅供参考，不能覆盖正文。商品范围可能包含按规格注明来源的批次资料。'
         content = json.dumps(context, ensure_ascii=False)
         if config['api_format'] == 'responses':
             payload['input'][0]['content'][0]['text'] = content
@@ -238,6 +267,8 @@ class Service:
                     if current.get('analysis_schema') == 'negative-v1':
                         review.update(analysis_schema='negative-v1', analysis=result['analysis'],
                                       model_analysis=copy.deepcopy(result['analysis']), check_outcomes={})
+                        if current['settings'].get('workflow'):
+                            review['workflow'] = current['settings']['workflow']
                     self.store.event(db, identifier, 'model_call_completed', {'review_id': review['review_id'],
                         'attempt': review['attempts'], 'usage': result.get('usage'),
                         'latency_seconds': result.get('latency_seconds'), 'returned_model': result.get('returned_model'),
@@ -344,7 +375,7 @@ class Service:
             self.store.put_task(db, task)
             return task
 
-    def generate_ready_reply_group(self, owner, identifier, version):
+    def generate_ready_reply_group(self, owner, identifier, version, offset=None):
         from negative import state, reply, diarrhea_reply_template
         from replies import reply_basis
         with self.store.transaction() as db:
@@ -352,10 +383,13 @@ class Service:
             self.check_mutable(task, version)
             if task.get('analysis_schema') != 'negative-v1':
                 raise Problem(409, 'negative_schema_required', '仅适用于差评工作台。')
-            pending = [r for r in task['records'] if state(r) == 'ready' and not reply(r)['confirmed']]
-        if not pending:
+            ready = [r for r in task['records'] if state(r) == 'ready']
+            if offset is None:
+                group = [r for r in ready if not reply(r)['confirmed']][:5]
+            else:
+                group = ready[offset:offset + 5]
+        if not group:
             return task, 0
-        group = pending[:5]
         generated = {}
         model_records = []
         for record in group:
@@ -366,7 +400,10 @@ class Service:
                 model_records.append(record)
         usage = None
         if model_records:
-            model_replies, usage = self.runner.generate_replies(model_records)
+            model_replies, usage = self.runner.generate_replies([
+                {**r, 'product_scope': task['product_scope']} if r.get('workflow') else r
+                for r in model_records
+            ])
             generated.update(model_replies)
         with self.store.transaction() as db:
             _, task = self.store.task_row(db, identifier, owner)
@@ -462,14 +499,20 @@ class Service:
         if task['status'] in ['queued', 'running']:
             raise Problem(409, 'task_active', '分析运行中，请完成后再修改或继续。')
 
+    def settings_for_task(self, task):
+        if hasattr(self.runner, 'prepare_existing'):
+            return self.runner.prepare_existing(task)
+        if hasattr(self.runner, 'prepare_for'):
+            return self.runner.prepare_for(task.get('analysis_schema', 'legacy-v1'))
+        return self.runner.prepare()
+
     def resume(self, owner, identifier, version):
         with self.store.transaction() as db:
             _, task = self.store.task_row(db, identifier, owner)
             self.check_mutable(task, version)
             if task['status'] == 'draft':
                 raise Problem(409, 'draft_requires_start', '本批尚未开始，请使用开始分析。')
-            settings = (self.runner.prepare_for(task.get('analysis_schema', 'legacy-v1'))
-                        if hasattr(self.runner, 'prepare_for') else self.runner.prepare())
+            settings = self.settings_for_task(task)
             if task['settings'] != settings:
                 raise Problem(409, 'settings_changed', '模型配置或提示词已变化，请创建新任务。')
             retry = [r for r in task['records'] if r['execution']!='completed']
@@ -496,8 +539,7 @@ class Service:
             self.check_mutable(task, version)
             if task.get('analysis_schema') != 'negative-v1' or task['status'] != 'draft':
                 raise Problem(409, 'not_draft', '仅可开始尚未分析的新差评批次。')
-            settings = (self.runner.prepare_for('negative-v1') if hasattr(self.runner, 'prepare_for')
-                        else self.runner.prepare())
+            settings = self.settings_for_task(task)
             if settings != task['settings']:
                 raise Problem(409, 'settings_changed', '配置或提示词已变化，请重新导入，避免混用版本。')
             for row in db.execute('SELECT payload FROM tasks WHERE owner=?', (owner,)):

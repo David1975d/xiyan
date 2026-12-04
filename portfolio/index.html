@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>析言 · 差评工作台演示</title>
+<link rel="stylesheet" href="negative.css">
+<script src="demo.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand">析言</div>
+  <nav aria-label="主要导航">
+    <button class="active" id="work-tab" aria-pressed="true">评论处理</button>
+    <button id="report-tab" aria-pressed="false">批次复盘</button>
+  </nav>
+  <button class="btn" id="reset">重置演示</button>
+</header>
+<main>
+  <section class="batch-bar"><div>
+    <h1>乳清蛋白粉差评 · 合成样本</h1>
+    <p class="batch-meta">体验分流、复核和回复。分析结果已预置，操作仅在当前页面生效。</p>
+  </div></section>
+  <section class="review-table" id="work">
+    <div class="table-tools"><h2>评论明细</h2></div>
+    <div class="filters" id="filters" aria-label="处理状态"></div>
+    <div class="table-scroll"><table>
+      <thead><tr><th>评论原文</th><th>问题</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </section>
+  <section class="report" id="report" hidden></section>
+  <p class="batch-meta"><a href="https://github.com/David1975d/xiyan/tree/codex/portfolio-release">查看源码与本地复现方法</a></p>
+  <p class="inline-error" id="error" role="alert" hidden></p>
+</main>
+<dialog id="review-dialog">
+  <div class="dialog-toolbar"><span>评论详情</span><button class="close" aria-label="关闭详情">×</button></div>
+  <article id="detail"></article>
+</dialog>
+</body>
+</html>
