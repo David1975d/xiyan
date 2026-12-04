@@ -12,6 +12,16 @@ page = page.replace('<script src="/negative.js" defer>',
                     '<script src="/replay.js" defer></script><script src="/negative.js" defer>')
 page = page.replace('id="import-open">导入评论', 'id="import-open">导入批次')
 page = page.replace('<main>', '<main><p class="batch-meta">作品集演示 · 请选择一个已保存批次。分析和回复均回放已有结果。</p>', 1)
+page = page.replace(
+    '</main>',
+    '<footer class="batch-meta" style="margin: 24px 0 12px">'
+    '这是析言的作品集演示，分析与回复均回放已有结果。'
+    '如需分析自己的评论，可前往 '
+    '<a href="https://github.com/David1975d/xiyan/blob/codex/portfolio-release/portfolio/README.md" '
+    'style="color: inherit">GitHub 查看从零复现与配置步骤</a>。'
+    '</footer></main>',
+    1,
+)
 intro = page.index('<dialog id="import-dialog">')
 end = page.index('</dialog>', intro) + len('</dialog>')
 page = page[:intro] + """<dialog id="import-dialog"><div class="row"><h2>导入批次</h2>
