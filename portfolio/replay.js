@@ -28,7 +28,10 @@ const replay = (() => {
     if (url.pathname === '/api/session') {
       const response = await fetch('batches.json');
       if (!response.ok) throw new Error('无法读取演示批次，请刷新重试。');
-      for (const batch of await response.json()) catalog.set(batch.id, batch);
+      for (const batch of await response.json()) {
+        const name = batch.id === 'cpt' ? batch.name.replace('（新版评测）', '') : batch.name;
+        catalog.set(batch.id, {...batch, name});
+      }
       return {csrf_token: ''};
     }
     if (url.pathname === '/api/tasks') return {tasks: [...imported.values()].map(task)};
