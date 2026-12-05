@@ -51,7 +51,7 @@ script = replace_once(script, "r.reply_available?'已回复':", "r.reply_availab
 script = replace_once(script, "plan.available?'已回复':", "plan.available&&r.processing_state!=='checked'?'已回复':")
 script = replace_once(script, "  if(ui.task.status==='completed'){", """  if(ui.filter==='pending_check' && counts.pending_check && !ui.task.review_revealed){
     const path=taskPath();
-    $('#filters').insertAdjacentHTML('beforeend','<button class="btn primary" id="reveal-review">查看复核结果</button>');
+    $('#filters .reason-filters').insertAdjacentHTML('beforeend','<button class="btn primary" id="reveal-review" style="margin-inline-start:auto">查看复核结果</button>');
     $('#reveal-review').onclick=async e=>{
       e.currentTarget.disabled=true;
       try {
@@ -69,7 +69,7 @@ script = replace_once(script, "  if(ui.task.status==='completed'){", """  if(ui.
       }
     };
   }
-  if(ui.task.status==='completed'){""")
+  if(ui.task.status==='completed' && ui.filter!=='pending_check'){""")
 start = script.index("  const showError=e=>")
 end = script.index("\n}\n\nasync function loadReport", start)
 script = script[:start] + """  const human = $('#human');
