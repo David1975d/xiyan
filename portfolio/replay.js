@@ -10,16 +10,25 @@ const replay = (() => {
     if (!batch.analyzed) return {...saved, execution: 'pending', processing_state: 'incomplete',
       processing_label: '待分析', display_analysis: null, check_items: [], check_kinds: [], problem_tags: [],
       summary: '', handling_hint: '', reply: emptyReply};
+    if (!batch.reviewRevealed && saved.processing_state === 'checked') {
+      const check_items = saved.check_items.map(check => ({...check, closed: false, outcome: null}));
+      return {...saved, processing_state: 'pending_check', processing_label: '待复核',
+        check_items, check_kinds: [...new Set(check_items.map(check => check.kind))], reply: emptyReply};
+    }
     return {...saved, reply: batch.replied ? saved.reply : emptyReply};
   }
 
   function task(batch) {
-    const report = batch.source.report;
+    const pending = new Set(batch.source.records.filter(row =>
+      currentRecord(batch, row).processing_state === 'pending_check').map(row => row.review_id));
+    const categories = batch.analyzed ? batch.source.report.categories.map(category => ({
+      ...category, pending_check: category.reviews.filter(row => pending.has(row.review_id)).length
+    })) : [];
     return {task_id: batch.source.id, name: batch.source.name, analysis_schema: 'negative-v1',
-      settings: {workflow: 'replay'}, version: batch.version, status: batch.analyzed ? 'completed' : 'draft',
+      settings: {workflow: 'replay'}, review_revealed: batch.reviewRevealed, version: batch.version, status: batch.analyzed ? 'completed' : 'draft',
       statistics: {total_reviews: batch.source.records.length,
         completed_reviews: batch.analyzed ? batch.source.records.length : 0, failed_reviews: 0,
-        negative_analysis: {categories: batch.analyzed ? report.categories : []}}};
+        negative_analysis: {categories: categories}}};
   }
 
   async function request(path, options = {}) {
@@ -39,7 +48,7 @@ const replay = (() => {
       const {import_id: id} = JSON.parse(options.body);
       const source = catalog.get(id);
       if (!source) throw new Error('请选择演示批次。');
-      const batch = {source, version: 1, analyzed: false, replied: false};
+      const batch = {source, version: 1, analyzed: false, reviewRevealed: false, replied: false};
       imported.set(id, batch);
       return task(batch);
     }
@@ -52,9 +61,17 @@ const replay = (() => {
       batch.version++;
       return task(batch);
     }
-    if (section === 'retrospective') return batch.analyzed ? batch.source.report : {analyzed_reviews: 0, categories: []};
+    if (section === 'reveal-review') {
+      if (options.method !== 'POST' || !batch.analyzed) throw new Error('请先开始分析。');
+      if (!batch.reviewRevealed) {
+        batch.reviewRevealed = true;
+        batch.version++;
+      }
+      return task(batch);
+    }
+    if (section === 'retrospective') return batch.analyzed ? {...batch.source.report, categories: task(batch).statistics.negative_analysis.categories} : {analyzed_reviews: 0, categories: []};
     if (section === 'replies' && parts[5] === 'generate-ready') {
-      const count = batch.replied ? 0 : batch.source.records.filter(row => row.reply.available).length;
+      const count = batch.replied ? 0 : batch.source.records.filter(row => row.reply.available && (batch.reviewRevealed || row.processing_state !== 'checked')).length;
       batch.replied = true;
       batch.version++;
       return {...task(batch), generated_count: 0, replayed_count: count};
