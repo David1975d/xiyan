@@ -47,6 +47,29 @@ script = replace_once(script, "button.disabled=ui.replying||active()||!counts.re
 script = replace_once(script, "total+=result.generated_count;", "total+=result.replayed_count;")
 script = replace_once(script, "已生成并保存 ", "已载入 ")
 script = replace_once(script, "本批可直接处理的评论已回复", "已恢复本批历史回复")
+script = replace_once(script, "r.reply_available?'已回复':", "r.reply_available&&r.processing_state!=='checked'?'已回复':")
+script = replace_once(script, "plan.available?'已回复':", "plan.available&&r.processing_state!=='checked'?'已回复':")
+script = replace_once(script, "  if(ui.task.status==='completed'){", """  if(ui.filter==='pending_check' && counts.pending_check && !ui.task.review_revealed){
+    const path=taskPath();
+    $('#filters').insertAdjacentHTML('beforeend','<button class="btn primary" id="reveal-review">查看复核结果</button>');
+    $('#reveal-review').onclick=async e=>{
+      e.currentTarget.disabled=true;
+      try {
+        const result=await api(path+'/reveal-review',{method:'POST'});
+        if(taskPath()!==path)return;
+        ui.task=result;
+        ui.filter='checked';ui.checkKind='';ui.topic='';ui.q='';ui.page=0;
+        $('#search-comments').value='';
+        batchHeader();
+        await loadRows();
+        toast('已载入历史复核结果');
+      } catch(err) {
+        error(err.message);
+        await loadRows();
+      }
+    };
+  }
+  if(ui.task.status==='completed'){""")
 start = script.index("  const showError=e=>")
 end = script.index("\n}\n\nasync function loadReport", start)
 script = script[:start] + """  const human = $('#human');
